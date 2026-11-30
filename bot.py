@@ -547,11 +547,12 @@ def get_demote_roles(member):
 
 class RoleSelect(discord.ui.Select):
 
-    def __init__(self, target_member, action, roles, authorized_user_id):
+    def __init__(self, target_member, action, roles, authorized_user_id, reason):
 
         self.target_member = target_member
         self.action = action
         self.authorized_user_id = authorized_user_id
+        self.reason = reason
 
         options = []
 
@@ -602,7 +603,8 @@ class RoleSelect(discord.ui.Select):
 
         success, old_role, error = await change_member_rank(
             self.target_member,
-            new_role
+            new_role,
+            self.reason
         )
 
         if not success:
@@ -635,6 +637,7 @@ class RoleSelect(discord.ui.Select):
             embed.description = (
                 f"{self.target_member.mention} was promoted because they have "
                 f"been active!\n\n"
+                f"**Reason:** {self.reason}\n\n"
                 f"**Previous rank:** {old_text}\n"
                 f"**New rank:** {new_role.mention}\n\n"
                 "Thanks for being active!"
@@ -642,6 +645,7 @@ class RoleSelect(discord.ui.Select):
         else:
             embed.description = (
                 f"{self.target_member.mention} was demoted.\n\n"
+                f"**Reason:** {self.reason}\n\n"
                 f"**Previous rank:** {old_text}\n"
                 f"**New rank:** {new_role.mention}"
             )
@@ -654,20 +658,22 @@ class RoleSelect(discord.ui.Select):
 
 class RolePanel(discord.ui.View):
 
-    def __init__(self, target_member, action, roles, authorized_user_id):
+    def __init__(self, target_member, action, roles, authorized_user_id, reason):
 
         super().__init__(timeout=60)
 
         self.target_member = target_member
         self.action = action
         self.authorized_user_id = authorized_user_id
+        self.reason = reason
 
         self.add_item(
             RoleSelect(
                 target_member,
                 action,
                 roles,
-                authorized_user_id
+                authorized_user_id,
+                reason
             )
         )
 
@@ -691,7 +697,7 @@ class RolePanel(discord.ui.View):
         )
 
 
-async def change_member_rank(member, new_role):
+async def change_member_rank(member, new_role, reason):
 
     guild = member.guild
     bot_member = guild.me
@@ -724,7 +730,7 @@ async def change_member_rank(member, new_role):
 
             await member.remove_roles(
                 current_rank,
-                reason="Rank changed by Promote/Demote"
+                reason=f"Promote/Demote: {reason[:450]}"
             )
 
         except discord.Forbidden:
@@ -743,7 +749,7 @@ async def change_member_rank(member, new_role):
 
         await member.add_roles(
             new_role,
-            reason="Rank changed by Promote/Demote"
+            reason=f"Promote/Demote: {reason[:450]}"
         )
 
     except discord.Forbidden:
@@ -779,7 +785,7 @@ async def change_member_rank(member, new_role):
     return True, current_rank, None
 
 
-async def open_rank_menu(source, member, action):
+async def open_rank_menu(source, member, action, reason):
 
     requester = (
         source.author
@@ -859,6 +865,12 @@ async def open_rank_menu(source, member, action):
         inline=True
     )
 
+    embed.add_field(
+        name="Reason",
+        value=reason[:1024],
+        inline=False
+    )
+
     embed.set_thumbnail(
         url=member.display_avatar.url
     )
@@ -873,7 +885,8 @@ async def open_rank_menu(source, member, action):
         member,
         action,
         roles,
-        authorized_user_id
+        authorized_user_id,
+        reason
     )
 
     if isinstance(source, discord.Interaction):
@@ -2828,85 +2841,61 @@ def _rank_command_already_handled(message_id: int) -> bool:
 
 @bot.command(name="promote")
 @commands.check(lambda ctx: any(role.id == 1571928042853499131 for role in ctx.author.roles) or ctx.author.id == OWNER_USER_ID or ctx.author.guild_permissions.manage_roles)
-async def promote_prefix(
-    ctx,
-    member: discord.Member
-):
-
+async def promote_prefix(ctx, member: discord.Member, *, reason: str):
     if _rank_command_already_handled(ctx.message.id):
         return
+    reason = reason.strip()
+    if not reason:
+        await ctx.send("? You must provide a reason for this promotion.")
+        return
+    if len(reason) > 500:
+        await ctx.send("? The reason must be 500 characters or fewer.")
+        return
+    await open_rank_menu(ctx, member, "promote", reason)
 
-    await open_rank_menu(
-        ctx,
-        member,
-        "promote"
-    )
 
-
-@bot.tree.command(
-    name="promote",
-    description="Promote a member."
-)
-@app_commands.describe(
-    member="Member to promote"
-)
+@bot.tree.command(name="promote", description="Promote a member.")
+@app_commands.describe(member="Member to promote", reason="Required reason for the promotion")
 @app_commands.check(lambda interaction: any(role.id == 1571928042853499131 for role in interaction.user.roles) or interaction.user.id == OWNER_USER_ID or interaction.user.guild_permissions.manage_roles)
-async def promote_slash(
-    interaction,
-    member: discord.Member
-):
+async def promote_slash(interaction, member: discord.Member, reason: str):
+    reason = reason.strip()
+    if not reason:
+        await interaction.response.send_message("? You must provide a reason for this promotion.", ephemeral=True)
+        return
+    if len(reason) > 500:
+        await interaction.response.send_message("? The reason must be 500 characters or fewer.", ephemeral=True)
+        return
+    await open_rank_menu(interaction, member, "promote", reason)
 
-    await open_rank_menu(
-        interaction,
-        member,
-        "promote"
-    )
-
-
-# =========================================================
-# DEMOTE
-# =========================================================
 
 @bot.command(name="demote")
 @commands.check(lambda ctx: any(role.id == 1571928042853499131 for role in ctx.author.roles) or ctx.author.id == OWNER_USER_ID or ctx.author.guild_permissions.manage_roles)
-async def demote_prefix(
-    ctx,
-    member: discord.Member
-):
-
+async def demote_prefix(ctx, member: discord.Member, *, reason: str):
     if _rank_command_already_handled(ctx.message.id):
         return
+    reason = reason.strip()
+    if not reason:
+        await ctx.send("? You must provide a reason for this demotion.")
+        return
+    if len(reason) > 500:
+        await ctx.send("? The reason must be 500 characters or fewer.")
+        return
+    await open_rank_menu(ctx, member, "demote", reason)
 
-    await open_rank_menu(
-        ctx,
-        member,
-        "demote"
-    )
 
-
-@bot.tree.command(
-    name="demote",
-    description="Demote a member."
-)
-@app_commands.describe(
-    member="Member to demote"
-)
+@bot.tree.command(name="demote", description="Demote a member.")
+@app_commands.describe(member="Member to demote", reason="Required reason for the demotion")
 @app_commands.check(lambda interaction: any(role.id == 1571928042853499131 for role in interaction.user.roles) or interaction.user.id == OWNER_USER_ID or interaction.user.guild_permissions.manage_roles)
-async def demote_slash(
-    interaction,
-    member: discord.Member
-):
+async def demote_slash(interaction, member: discord.Member, reason: str):
+    reason = reason.strip()
+    if not reason:
+        await interaction.response.send_message("? You must provide a reason for this demotion.", ephemeral=True)
+        return
+    if len(reason) > 500:
+        await interaction.response.send_message("? The reason must be 500 characters or fewer.", ephemeral=True)
+        return
+    await open_rank_menu(interaction, member, "demote", reason)
 
-    await open_rank_menu(
-        interaction,
-        member,
-        "demote"
-    )
-
-
-# =========================================================
-# ROLE
-# =========================================================
 
 @bot.command(name="role")
 @commands.has_guild_permissions(manage_roles=True)
@@ -4197,7 +4186,11 @@ async def activitycheckstaff_slash(interaction: discord.Interaction):
         role.id == ASSISTANT_FOUNDER_ROLE_ID
         for role in getattr(interaction.user, "roles", [])
     )
-    if not (is_founder or is_assistant_founder):
+    has_promote_demote = any(
+        role.id == 1571928042853499131
+        for role in getattr(interaction.user, "roles", [])
+    )
+    if not (is_founder or is_assistant_founder or has_promote_demote):
         await interaction.response.send_message(
             "❌ Only the Founder and Assistant Founders can use this command.",
             ephemeral=True

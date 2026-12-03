@@ -1,5 +1,7 @@
 import os
+import asyncio
 import re
+import random
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
@@ -327,6 +329,9 @@ init_welcome_leave_db()
 class MyBot(commands.Bot):
 
     async def setup_hook(self):
+        init_giveaway_db()
+        self.add_view(GiveawayView())
+        self.giveaway_auto_task = asyncio.create_task(giveaway_auto_end_loop(self))
 
         print("🔄 Syncing global slash commands...")
 
@@ -4129,20 +4134,24 @@ async def activitycheck_slash(interaction: discord.Interaction):
         )
         return
 
-    # Founder is the configured owner account; Assistant Founders use the role ID.
-    is_founder = interaction.user.id == OWNER_USER_ID
-    is_assistant_founder = any(
-        role.id == ASSISTANT_FOUNDER_ROLE_ID
-        for role in getattr(interaction.user, "roles", [])
-    )
+    # Abel Community: Founder or Assistant Founder only.
+    # Other servers: Discord Administrator permission required.
+    if interaction.guild.id == 1525302300615118980:
+        is_founder = interaction.user.id == OWNER_USER_ID
+        is_assistant_founder = any(
+            role.id == ASSISTANT_FOUNDER_ROLE_ID
+            for role in getattr(interaction.user, "roles", [])
+        )
+        authorized = is_founder or is_assistant_founder
+    else:
+        authorized = interaction.user.guild_permissions.administrator
 
-    if not (is_founder or is_assistant_founder):
+    if not authorized:
         await interaction.response.send_message(
-            "❌ Only the Founder and Assistant Founders can use this command.",
+            "❌ You don't have permission to use this command.",
             ephemeral=True
         )
         return
-
     message = await interaction.channel.send(
         "@everyone\n\n"
         "**IMPORTANT — COMMUNITY ACTIVITY CHECK**\n\n"
@@ -4180,23 +4189,24 @@ async def activitycheckstaff_slash(interaction: discord.Interaction):
         )
         return
 
-    # Same permissions as /activitycheck: Founder or Assistant Founder.
-    is_founder = interaction.user.id == OWNER_USER_ID
-    is_assistant_founder = any(
-        role.id == ASSISTANT_FOUNDER_ROLE_ID
-        for role in getattr(interaction.user, "roles", [])
-    )
-    has_promote_demote = any(
-        role.id == 1571928042853499131
-        for role in getattr(interaction.user, "roles", [])
-    )
-    if not (is_founder or is_assistant_founder or has_promote_demote):
+    # Abel Community: Founder or Assistant Founder only.
+    # Other servers: Discord Administrator permission required.
+    if interaction.guild.id == 1525302300615118980:
+        is_founder = interaction.user.id == OWNER_USER_ID
+        is_assistant_founder = any(
+            role.id == ASSISTANT_FOUNDER_ROLE_ID
+            for role in getattr(interaction.user, "roles", [])
+        )
+        authorized = is_founder or is_assistant_founder
+    else:
+        authorized = interaction.user.guild_permissions.administrator
+
+    if not authorized:
         await interaction.response.send_message(
-            "❌ Only the Founder and Assistant Founders can use this command.",
+            "❌ You don't have permission to use this command.",
             ephemeral=True
         )
         return
-
     # Match the Staff Team role regardless of capitalization or spaces.
     staff_role = next(
         (
@@ -4238,6 +4248,985 @@ async def activitycheckstaff_slash(interaction: discord.Interaction):
 
 
 # =========================================================
+
+# =========================================================
+# GIVEAWAY SYSTEM - ABEL COMMUNITY
+# =========================================================
+
+GIVEAWAY_DB = "giveaways.db"
+GIVEAWAY_ASSISTANT_ROLE_ID = 1545089488227795035
+GIVEAWAY_HOME_GUILD_ID = 1525302300615118980
+
+
+
+def init_giveaway_db():
+    with sqlite3.connect(GIVEAWAY_DB) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS giveaways (
+                message_id INTEGER PRIMARY KEY,
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                prize TEXT NOT NULL,
+                winners_count INTEGER NOT NULL,
+                ends_at REAL NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                required_role_id INTEGER
+            )
+        """)
+        columns = {
+            row[1] for row in conn.execute(
+                "PRAGMA table_info(giveaways)"
+            ).fetchall()
+        }
+        if "required_role_id" not in columns:
+            conn.execute(
+                "ALTER TABLE giveaways ADD COLUMN required_role_id INTEGER"
+            )
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS giveaway_entries (
+                message_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                PRIMARY KEY (message_id, user_id)
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS giveaway_winners (
+                message_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                position INTEGER NOT NULL,
+                PRIMARY KEY (message_id, position)
+            )
+        """)
+        conn.commit()
+
+
+
+GIVEAWAY_STAFF_ROLE_ID = 1525306914106376363
+
+def giveaway_authorized(interaction):
+    if interaction.guild is None:
+        return False
+
+    if interaction.guild.id == GIVEAWAY_HOME_GUILD_ID:
+        if interaction.user.id == OWNER_USER_ID:
+            return True
+
+        return any(
+            role.id == GIVEAWAY_ASSISTANT_ROLE_ID
+            for role in getattr(interaction.user, "roles", [])
+        )
+
+    return interaction.user.guild_permissions.administrator
+
+
+def giveaway_manage_participants_authorized(interaction):
+    if interaction.guild is None:
+        return False
+
+    if interaction.guild.id == GIVEAWAY_HOME_GUILD_ID:
+        allowed_roles = {
+            GIVEAWAY_ASSISTANT_ROLE_ID,
+            GIVEAWAY_STAFF_ROLE_ID
+        }
+        return (
+            interaction.user.id == OWNER_USER_ID
+            or any(
+                role.id in allowed_roles
+                for role in getattr(interaction.user, "roles", [])
+            )
+        )
+
+    return interaction.user.guild_permissions.administrator
+
+
+
+def make_giveaway_embed(
+    prize,
+    winners_count,
+    ends_at,
+    entrants_count=0,
+    winner_ids=None,
+    ended=False,
+    required_role_id=None
+):
+    description = (
+        f"**Prize:** {prize}\n\n"
+        "Click **Enter Giveaway** to participate!"
+    )
+
+    if required_role_id:
+        description += f"\n\n**Required role:** <@&{required_role_id}>"
+    else:
+        description += "\n\n**Entry:** Everyone can participate."
+
+    embed = discord.Embed(
+        title="🎉 GIVEAWAY",
+        description=description,
+        color=discord.Color.blurple()
+    )
+
+    embed.add_field(
+        name="🏆 Winners",
+        value=str(winners_count),
+        inline=True
+    )
+    embed.add_field(
+        name="👥 Participants",
+        value=str(entrants_count),
+        inline=True
+    )
+
+    if ended:
+        winners_text = (
+            "\n".join(f"<@{uid}>" for uid in (winner_ids or []))
+            if winner_ids else "No valid participants."
+        )
+        embed.add_field(
+            name="🎊 Giveaway ended",
+            value=winners_text,
+            inline=False
+        )
+    else:
+        embed.add_field(
+            name="⏰ Ends",
+            value=f"<t:{int(ends_at)}:R>",
+            inline=False
+        )
+
+    embed.set_footer(text="Abel Community Giveaways")
+    return embed
+
+
+async def refresh_giveaway_message(bot_instance, message_id):
+    try:
+        with sqlite3.connect(GIVEAWAY_DB) as conn:
+            row = conn.execute(
+                """SELECT guild_id, channel_id, prize, winners_count,
+                          ends_at, status, required_role_id
+                   FROM giveaways WHERE message_id = ?""",
+                (message_id,)
+            ).fetchone()
+
+            if row is None or row[5] != "active":
+                return
+
+            participant_count = conn.execute(
+                "SELECT COUNT(*) FROM giveaway_entries WHERE message_id = ?",
+                (message_id,)
+            ).fetchone()[0]
+
+        channel = bot_instance.get_channel(row[1])
+        if channel is None:
+            channel = await bot_instance.fetch_channel(row[1])
+
+        message = await channel.fetch_message(message_id)
+
+        embed = make_giveaway_embed(
+            row[2],
+            row[3],
+            row[4],
+            entrants_count=participant_count,
+            required_role_id=row[6]
+        )
+
+        await message.edit(embed=embed)
+
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException) as error:
+        print(f"Giveaway embed refresh failed: {error}")
+
+
+def giveaway_participant_pages(guild, user_ids):
+    lines = []
+    for number, user_id in enumerate(user_ids, start=1):
+        member = guild.get_member(user_id)
+        if member:
+            display = f"{number}. {member.mention} — {member.display_name}"
+        else:
+            display = f"{number}. <@{user_id}> — Left server"
+        lines.append(display)
+
+    if not lines:
+        return ["There are currently no participants."]
+
+    pages = []
+    current = ""
+    for line in lines:
+        candidate = current + ("\n" if current else "") + line
+        if len(candidate) > 1700:
+            pages.append(current)
+            current = line
+        else:
+            current = candidate
+
+    if current:
+        pages.append(current)
+
+    return pages
+
+
+
+class GiveawayParticipantSelect(discord.ui.Select):
+    def __init__(self, parent_view):
+        self.parent_view = parent_view
+        options = []
+
+        for user_id in parent_view.current_page_ids:
+            member = parent_view.guild.get_member(user_id)
+            label = member.display_name if member else f"User {user_id}"
+            label = label[:100]
+
+            options.append(
+                discord.SelectOption(
+                    label=label,
+                    value=str(user_id),
+                    description=f"User ID: {user_id}"[:100]
+                )
+            )
+
+        super().__init__(
+            placeholder="Select a participant to remove",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        self.parent_view.selected_user_id = int(self.values[0])
+        self.parent_view.remove_button.disabled = False
+
+        await interaction.response.edit_message(
+            embed=self.parent_view.make_embed(),
+            view=self.parent_view
+        )
+
+
+class GiveawayParticipantsView(discord.ui.View):
+    def __init__(self, guild, message_id, user_ids):
+        super().__init__(timeout=180)
+
+        self.guild = guild
+        self.message_id = message_id
+        self.user_ids = list(user_ids)
+        self.page = 0
+        self.selected_user_id = None
+        self.participant_select = None
+
+        self.refresh_components()
+
+    @property
+    def current_page_ids(self):
+        start = self.page * 25
+        return self.user_ids[start:start + 25]
+
+    @property
+    def page_count(self):
+        return max(1, (len(self.user_ids) + 24) // 25)
+
+    def make_embed(self):
+        current_ids = self.current_page_ids
+
+        if current_ids:
+            lines = []
+            for index, user_id in enumerate(current_ids, start=self.page * 25 + 1):
+                member = self.guild.get_member(user_id)
+                name = member.mention if member else f"<@{user_id}>"
+                lines.append(f"**{index}.** {name}")
+
+            description = "\\n".join(lines)
+        else:
+            description = "No participants have entered this giveaway yet."
+
+        if self.selected_user_id is not None:
+            description += (
+                f"\\n\\n**Selected:** <@{self.selected_user_id}>"
+            )
+
+        return discord.Embed(
+            title=f"Giveaway Participants ({len(self.user_ids)} total)",
+            description=description,
+            color=discord.Color.blurple()
+        )
+
+    def refresh_components(self):
+        if self.participant_select is not None:
+            self.remove_item(self.participant_select)
+            self.participant_select = None
+
+        if self.current_page_ids:
+            self.participant_select = GiveawayParticipantSelect(self)
+            self.add_item(self.participant_select)
+
+        self.previous_button.disabled = self.page <= 0
+        self.next_button.disabled = self.page >= self.page_count - 1
+        self.remove_button.disabled = self.selected_user_id is None
+
+    @discord.ui.button(
+        label="Previous",
+        style=discord.ButtonStyle.secondary,
+        custom_id="abel_giveaway:participants_previous",
+        row=1
+    )
+    async def previous_button(self, interaction, button):
+        if self.page > 0:
+            self.page -= 1
+
+        self.selected_user_id = None
+        self.refresh_components()
+
+        await interaction.response.edit_message(
+            embed=self.make_embed(),
+            view=self
+        )
+
+    @discord.ui.button(
+        label="Next",
+        style=discord.ButtonStyle.secondary,
+        custom_id="abel_giveaway:participants_next",
+        row=1
+    )
+    async def next_button(self, interaction, button):
+        if self.page < self.page_count - 1:
+            self.page += 1
+
+        self.selected_user_id = None
+        self.refresh_components()
+
+        await interaction.response.edit_message(
+            embed=self.make_embed(),
+            view=self
+        )
+
+    @discord.ui.button(
+        label="Remove Participant",
+        style=discord.ButtonStyle.danger,
+        custom_id="abel_giveaway:participants_remove",
+        row=2,
+        disabled=True
+    )
+    async def remove_button(self, interaction, button):
+        if not giveaway_manage_participants_authorized(interaction):
+            await interaction.response.send_message(
+                "You don't have permission to remove giveaway participants.",
+                ephemeral=True
+            )
+            return
+
+        if interaction.guild is None or interaction.guild.id != self.guild.id:
+            await interaction.response.send_message(
+                "This action is not available in this server.",
+                ephemeral=True
+            )
+            return
+
+        if self.selected_user_id is None:
+            await interaction.response.send_message(
+                "Select a participant first.",
+                ephemeral=True
+            )
+            return
+
+        with sqlite3.connect(GIVEAWAY_DB) as conn:
+            row = conn.execute(
+                "SELECT guild_id, status FROM giveaways WHERE message_id = ?",
+                (self.message_id,)
+            ).fetchone()
+
+            if row is None or row[0] != self.guild.id:
+                await interaction.response.send_message(
+                    "Giveaway not found.",
+                    ephemeral=True
+                )
+                return
+
+            if row[1] != "active":
+                await interaction.response.send_message(
+                    "You can only remove participants from active giveaways.",
+                    ephemeral=True
+                )
+                return
+
+            cursor = conn.execute(
+                """DELETE FROM giveaway_entries
+                   WHERE message_id = ? AND user_id = ?""",
+                (self.message_id, self.selected_user_id)
+            )
+            conn.commit()
+
+            if cursor.rowcount:
+                self.user_ids = [
+                    item[0] for item in conn.execute(
+                        """SELECT user_id FROM giveaway_entries
+                           WHERE message_id = ? ORDER BY rowid""",
+                        (self.message_id,)
+                    ).fetchall()
+                ]
+
+        if cursor.rowcount == 0:
+            await interaction.response.send_message(
+                "That member is no longer participating in this giveaway.",
+                ephemeral=True
+            )
+            return
+
+        removed_user_id = self.selected_user_id
+        self.page = min(self.page, self.page_count - 1)
+        self.selected_user_id = None
+        self.refresh_components()
+
+        await interaction.response.edit_message(
+            embed=self.make_embed(),
+            view=self
+        )
+
+        await refresh_giveaway_message(
+            interaction.client, self.message_id
+        )
+        print(
+            f"Giveaway {self.message_id}: removed participant {removed_user_id}"
+        )
+
+
+class GiveawayView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Enter Giveaway 🎉",
+        style=discord.ButtonStyle.success,
+        custom_id="abel_giveaway:enter"
+    )
+    async def enter_giveaway(self, interaction, button):
+        if interaction.guild is None or interaction.message is None:
+            await interaction.response.send_message(
+                "This button only works inside a server.",
+                ephemeral=True
+            )
+            return
+
+        if interaction.user.bot:
+            await interaction.response.send_message(
+                "Bots cannot enter giveaways.",
+                ephemeral=True
+            )
+            return
+
+        message_id = interaction.message.id
+
+        with sqlite3.connect(GIVEAWAY_DB) as conn:
+            row = conn.execute(
+                """SELECT guild_id, ends_at, status, required_role_id
+                   FROM giveaways WHERE message_id = ?""",
+                (message_id,)
+            ).fetchone()
+
+            if row is None or row[0] != interaction.guild.id:
+                await interaction.response.send_message(
+                    "This giveaway is not available.",
+                    ephemeral=True
+                )
+                return
+
+            if row[2] != "active" or datetime.now(timezone.utc).timestamp() >= row[1]:
+                await interaction.response.send_message(
+                    "This giveaway has ended.",
+                    ephemeral=True
+                )
+                return
+
+            if row[3]:
+                member_role_ids = {
+                    role.id for role in getattr(interaction.user, "roles", [])
+                }
+                if row[3] not in member_role_ids:
+                    role = interaction.guild.get_role(row[3])
+                    role_text = role.mention if role else "the required role"
+                    await interaction.response.send_message(
+                        f"You need {role_text} to enter this giveaway.",
+                        ephemeral=True
+                    )
+                    return
+
+            existing = conn.execute(
+                """SELECT 1 FROM giveaway_entries
+                   WHERE message_id = ? AND user_id = ?""",
+                (message_id, interaction.user.id)
+            ).fetchone()
+
+            if existing:
+                await interaction.response.send_message(
+                    "You have already entered this giveaway.",
+                    ephemeral=True
+                )
+                return
+
+            conn.execute(
+                """INSERT INTO giveaway_entries
+                   (message_id, user_id) VALUES (?, ?)""",
+                (message_id, interaction.user.id)
+            )
+            conn.commit()
+
+        await interaction.response.send_message(
+            "You successfully entered the giveaway!",
+            ephemeral=True
+        )
+        await refresh_giveaway_message(
+            interaction.client, message_id
+        )
+
+    @discord.ui.button(
+        label="View Participants",
+        style=discord.ButtonStyle.primary,
+        custom_id="abel_giveaway:view_participants"
+    )
+    async def view_participants(self, interaction, button):
+        if interaction.guild is None or interaction.message is None:
+            await interaction.response.send_message(
+                "This button only works inside a server.",
+                ephemeral=True
+            )
+            return
+
+        with sqlite3.connect(GIVEAWAY_DB) as conn:
+            row = conn.execute(
+                "SELECT guild_id FROM giveaways WHERE message_id = ?",
+                (interaction.message.id,)
+            ).fetchone()
+            if row is None or row[0] != interaction.guild.id:
+                await interaction.response.send_message(
+                    "Giveaway not found.",
+                    ephemeral=True
+                )
+                return
+
+            user_ids = [
+                item[0] for item in conn.execute(
+                    """SELECT user_id FROM giveaway_entries
+                       WHERE message_id = ? ORDER BY rowid""",
+                    (interaction.message.id,)
+                ).fetchall()
+            ]
+
+        view = GiveawayParticipantsView(
+            interaction.guild,
+            interaction.message.id,
+            user_ids
+        )
+        await interaction.response.send_message(
+            embed=view.make_embed(),
+            view=view,
+            ephemeral=True
+        )
+
+
+async def finish_giveaway(bot_instance, message_id):
+    with sqlite3.connect(GIVEAWAY_DB) as conn:
+        row = conn.execute(
+            """SELECT message_id, guild_id, channel_id, prize,
+                      winners_count, ends_at, status
+               FROM giveaways WHERE message_id = ?""",
+            (message_id,)
+        ).fetchone()
+
+        if row is None or row[6] != "active":
+            return False
+
+        entrants = [
+            item[0] for item in conn.execute(
+                "SELECT user_id FROM giveaway_entries WHERE message_id = ?",
+                (message_id,)
+            ).fetchall()
+        ]
+
+        winner_ids = random.sample(
+            entrants,
+            min(row[4], len(entrants))
+        )
+
+        cursor = conn.execute(
+            """UPDATE giveaways SET status = 'ended'
+               WHERE message_id = ? AND status = 'active'""",
+            (message_id,)
+        )
+        if cursor.rowcount == 0:
+            return False
+
+        conn.execute(
+            "DELETE FROM giveaway_winners WHERE message_id = ?",
+            (message_id,)
+        )
+
+        for position, user_id in enumerate(winner_ids, start=1):
+            conn.execute(
+                """INSERT INTO giveaway_winners
+                   (message_id, user_id, position) VALUES (?, ?, ?)""",
+                (message_id, user_id, position)
+            )
+        conn.commit()
+
+    guild = bot_instance.get_guild(row[1])
+    if guild is None:
+        return True
+
+    channel = guild.get_channel(row[2])
+
+    if channel:
+        try:
+            message = await channel.fetch_message(message_id)
+            embed = make_giveaway_embed(
+                row[3],
+                row[4],
+                row[5],
+                len(entrants),
+                winner_ids,
+                ended=True
+            )
+            await message.edit(embed=embed, view=None)
+
+            if winner_ids:
+                mentions = ", ".join(f"<@{uid}>" for uid in winner_ids)
+                await channel.send(
+                    f"🎉 Congratulations {mentions}! You won **{row[3]}**!",
+                    allowed_mentions=discord.AllowedMentions(users=True)
+                )
+            else:
+                await channel.send(
+                    f"The giveaway for **{row[3]}** has ended. "
+                    "There were no participants."
+                )
+        except discord.HTTPException as error:
+            print(f"Giveaway message update error: {error}")
+
+    for user_id in winner_ids:
+        try:
+            winner = guild.get_member(user_id)
+            if winner is None:
+                winner = await guild.fetch_member(user_id)
+            await winner.send(
+                f"🎉 Congratulations! You won **{row[3]}** "
+                f"in the **{guild.name}** giveaway!"
+            )
+        except (discord.Forbidden, discord.HTTPException) as error:
+            print(f"Could not DM giveaway winner {user_id}: {error}")
+        except Exception as error:
+            print(f"Winner DM error for {user_id}: {error}")
+
+    return True
+
+
+async def giveaway_auto_end_loop(bot_instance):
+    await bot_instance.wait_until_ready()
+
+    while not bot_instance.is_closed():
+        try:
+            now = datetime.now(timezone.utc).timestamp()
+
+            with sqlite3.connect(GIVEAWAY_DB) as conn:
+                due = conn.execute(
+                    """SELECT message_id FROM giveaways
+                       WHERE status = 'active' AND ends_at <= ?""",
+                    (now,)
+                ).fetchall()
+
+            for item in due:
+                try:
+                    await finish_giveaway(bot_instance, item[0])
+                except Exception as error:
+                    print(f"Giveaway auto-end error: {error}")
+
+        except Exception as error:
+            print(f"Giveaway background task error: {error}")
+
+        await asyncio.sleep(15)
+
+
+
+@bot.tree.command(
+    name="giveaway",
+    description="Create a new giveaway."
+)
+@app_commands.describe(
+    prize="The prize of the giveaway",
+    duration="Examples: 10S (seconds), 1M (minute), 1H (hour), 1D (day)",
+    winners="Number of winners (1-20)",
+    channel="Channel where the giveaway will be posted",
+    required_role="Optional role required to enter"
+)
+async def giveaway_slash(
+    interaction: discord.Interaction,
+    prize: app_commands.Range[str, 1, 200],
+    duration: str,
+    winners: app_commands.Range[int, 1, 20],
+    channel: discord.TextChannel = None,
+    required_role: discord.Role = None
+):
+    if not giveaway_authorized(interaction):
+        await interaction.response.send_message(
+            "You don't have permission to create giveaways.",
+            ephemeral=True
+        )
+        return
+
+    target = channel or interaction.channel
+    if target is None or not hasattr(target, "send"):
+        await interaction.response.send_message(
+            "Invalid giveaway channel.",
+            ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    duration_seconds = parse_duration(duration)
+
+    if duration_seconds is None or duration_seconds < 1:
+        await interaction.followup.send(
+            "Invalid duration. Use formats such as `10S`, `1M`, `1H` or `1D`.",
+            ephemeral=True
+        )
+        return
+
+    ends_at = datetime.now(timezone.utc).timestamp() + duration_seconds
+    required_role_id = required_role.id if required_role else None
+
+    embed = make_giveaway_embed(
+        prize,
+        winners,
+        ends_at,
+        required_role_id=required_role_id
+    )
+
+    try:
+        message = await target.send(
+            embed=embed,
+            view=GiveawayView()
+        )
+
+        with sqlite3.connect(GIVEAWAY_DB) as conn:
+            conn.execute(
+                """INSERT INTO giveaways
+                   (message_id, guild_id, channel_id, prize,
+                    winners_count, ends_at, status, required_role_id)
+                   VALUES (?, ?, ?, ?, ?, ?, 'active', ?)""",
+                (
+                    message.id,
+                    interaction.guild.id,
+                    target.id,
+                    prize,
+                    winners,
+                    ends_at,
+                    required_role_id
+                )
+            )
+            conn.commit()
+
+        await interaction.followup.send(
+            f"Giveaway created successfully!\n{message.jump_url}",
+            ephemeral=True
+        )
+    except Exception as error:
+        print(f"Giveaway creation error: {error}")
+        await interaction.followup.send(
+            "Could not create the giveaway. Check the bot's channel permissions.",
+            ephemeral=True
+        )
+
+
+@bot.tree.command(
+    name="endgiveaway",
+    description="End an active giveaway early."
+)
+@app_commands.describe(message_id="ID of the giveaway message")
+async def endgiveaway_slash(
+    interaction: discord.Interaction,
+    message_id: str
+):
+    if not giveaway_authorized(interaction):
+        await interaction.response.send_message(
+            "❌ You don't have permission to end giveaways.",
+            ephemeral=True
+        )
+        return
+
+    if not message_id.isdigit():
+        await interaction.response.send_message(
+            "❌ Enter a valid message ID.",
+            ephemeral=True
+        )
+        return
+
+    with sqlite3.connect(GIVEAWAY_DB) as conn:
+        row = conn.execute(
+            "SELECT guild_id, status FROM giveaways WHERE message_id = ?",
+            (int(message_id),)
+        ).fetchone()
+
+    if row is None or row[0] != interaction.guild.id:
+        await interaction.response.send_message(
+            "❌ Giveaway not found in this server.",
+            ephemeral=True
+        )
+        return
+
+    if row[1] != "active":
+        await interaction.response.send_message(
+            "❌ This giveaway has already ended.",
+            ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    await finish_giveaway(bot, int(message_id))
+
+    await interaction.followup.send(
+        "✅ Giveaway ended.",
+        ephemeral=True
+    )
+
+
+@bot.tree.command(
+    name="reroll",
+    description="Choose a new giveaway winner."
+)
+@app_commands.describe(message_id="ID of the giveaway message")
+async def reroll_slash(
+    interaction: discord.Interaction,
+    message_id: str
+):
+    if not giveaway_authorized(interaction):
+        await interaction.response.send_message(
+            "❌ You don't have permission to reroll giveaways.",
+            ephemeral=True
+        )
+        return
+
+    if not message_id.isdigit():
+        await interaction.response.send_message(
+            "❌ Enter a valid message ID.",
+            ephemeral=True
+        )
+        return
+
+    mid = int(message_id)
+
+    with sqlite3.connect(GIVEAWAY_DB) as conn:
+        row = conn.execute(
+            """SELECT guild_id, channel_id, prize, winners_count, ends_at, status
+               FROM giveaways WHERE message_id = ?""",
+            (mid,)
+        ).fetchone()
+
+        if row is None or row[0] != interaction.guild.id:
+            await interaction.response.send_message(
+                "❌ Giveaway not found in this server.",
+                ephemeral=True
+            )
+            return
+
+        if row[5] != "ended":
+            await interaction.response.send_message(
+                "❌ End the giveaway before rerolling.",
+                ephemeral=True
+            )
+            return
+
+        old_winners = conn.execute(
+            """SELECT position, user_id FROM giveaway_winners
+               WHERE message_id = ?""",
+            (mid,)
+        ).fetchall()
+
+        entrants = [
+            item[0] for item in conn.execute(
+                "SELECT user_id FROM giveaway_entries WHERE message_id = ?",
+                (mid,)
+            ).fetchall()
+        ]
+
+        previous_ids = [item[1] for item in old_winners]
+        candidates = [uid for uid in entrants if uid not in previous_ids]
+
+        if not candidates:
+            await interaction.response.send_message(
+                "❌ There are no new eligible participants for a reroll.",
+                ephemeral=True
+            )
+            return
+
+        new_winner = random.choice(candidates)
+        position = random.choice(
+            [item[0] for item in old_winners]
+        ) if old_winners else 1
+
+        conn.execute(
+            """DELETE FROM giveaway_winners
+               WHERE message_id = ? AND position = ?""",
+            (mid, position)
+        )
+
+        conn.execute(
+            """INSERT INTO giveaway_winners
+               (message_id, user_id, position) VALUES (?, ?, ?)""",
+            (mid, new_winner, position)
+        )
+
+        updated_winners = [
+            item[0] for item in conn.execute(
+                """SELECT user_id FROM giveaway_winners
+                   WHERE message_id = ? ORDER BY position""",
+                (mid,)
+            ).fetchall()
+        ]
+
+        conn.commit()
+
+    try:
+        reroll_member = interaction.guild.get_member(new_winner)
+        if reroll_member is None:
+            reroll_member = await interaction.guild.fetch_member(new_winner)
+        await reroll_member.send(
+            f"🎉 Congratulations! You were selected as a new winner "
+            f"of **{row[2]}** in **{interaction.guild.name}**!"
+        )
+    except (discord.Forbidden, discord.HTTPException) as error:
+        print(f"Could not DM reroll winner {new_winner}: {error}")
+    except Exception as error:
+        print(f"Reroll winner DM error: {error}")
+
+    channel = interaction.guild.get_channel(row[1])
+
+    if channel:
+        try:
+            message = await channel.fetch_message(mid)
+            entrant_count = len(entrants)
+
+            await message.edit(
+                embed=make_giveaway_embed(
+                    row[2],
+                    row[3],
+                    row[4],
+                    entrant_count,
+                    updated_winners,
+                    ended=True
+                ),
+                view=None
+            )
+        except discord.HTTPException:
+            pass
+
+        await channel.send(
+            f"🎉 New giveaway winner: <@{new_winner}>! "
+            f"Prize: **{row[2]}**",
+            allowed_mentions=discord.AllowedMentions(users=True)
+        )
+
+    await interaction.response.send_message(
+        f"✅ New winner selected: <@{new_winner}>",
+        ephemeral=True
+    )
+
+
 # START
 # =========================================================
 

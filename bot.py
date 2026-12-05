@@ -4145,7 +4145,6 @@ async def activitycheck_slash(interaction: discord.Interaction):
         authorized = is_founder or is_assistant_founder
     else:
         authorized = interaction.user.guild_permissions.administrator
-
     if not authorized:
         await interaction.response.send_message(
             "❌ You don't have permission to use this command.",
@@ -4189,7 +4188,7 @@ async def activitycheckstaff_slash(interaction: discord.Interaction):
         )
         return
 
-    # Abel Community: Founder or Assistant Founder only.
+    # Abel Community: Founder, Assistant Founder or Promote/Demote.
     # Other servers: Discord Administrator permission required.
     if interaction.guild.id == 1525302300615118980:
         is_founder = interaction.user.id == OWNER_USER_ID
@@ -4197,7 +4196,15 @@ async def activitycheckstaff_slash(interaction: discord.Interaction):
             role.id == ASSISTANT_FOUNDER_ROLE_ID
             for role in getattr(interaction.user, "roles", [])
         )
-        authorized = is_founder or is_assistant_founder
+        has_promote_demote = any(
+            role.id == 1571928042853499131
+            for role in getattr(interaction.user, "roles", [])
+        )
+        authorized = (
+            is_founder
+            or is_assistant_founder
+            or has_promote_demote
+        )
     else:
         authorized = interaction.user.guild_permissions.administrator
 
